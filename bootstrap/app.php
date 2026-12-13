@@ -23,8 +23,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'role' => EnsureUserHasRole::class,
         ]);
 
-        // Terapkan pemeriksaan maintenance pada seluruh request web.
-        // Middleware memiliki pengecualian untuk halaman maintenance dan Admin Cabang.
+        // Pemeriksaan maintenance pada request web
         $middleware->web(append: [
             EnsureMaintenanceMode::class,
         ]);
@@ -34,4 +33,5 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
         );
-    })->create();
+    })
+    ->create();

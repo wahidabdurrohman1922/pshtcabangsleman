@@ -1,3 +1,22 @@
+
+# =====================================================
+# STAGE 1: FRONTEND BUILD - NODE.JS 22
+# =====================================================
+FROM node:22-bookworm-slim AS frontend
+
+WORKDIR /app
+
+COPY package*.json ./
+
+RUN npm ci
+
+COPY . .
+
+RUN npm run build
+
+# =====================================================
+# STAGE 2: PHP + APACHE - LARAVEL 13
+# =====================================================
 FROM php:8.4-apache
 
 # System dependencies
@@ -5,7 +24,6 @@ RUN apt-get update && apt-get install -y \
     git curl unzip zip \
     libpq-dev libzip-dev libicu-dev \
     libpng-dev libjpeg62-turbo-dev libfreetype6-dev \
-    nodejs npm \
     && docker-php-ext-configure gd \
         --with-freetype --with-jpeg \
     && docker-php-ext-install -j$(nproc) \
@@ -16,39 +34,42 @@ RUN apt-get update && apt-get install -y \
 # Composer
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
-# Apache configuration
+# Apache document root
 ENV APACHE_DOCUMENT_ROOT=/var/www/html/public
 
 RUN sed -ri \
-    -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' \
+    's!/var/www/html!/var/www/html/public!g' \
     /etc/apache2/sites-available/000-default.conf \
     /etc/apache2/apache2.conf \
     && a2enmod rewrite headers
 
 WORKDIR /var/www/html
 
-# Copy source
+# Laravel source code
 COPY . .
 
-# Install PHP dependencies
+# Frontend production assets
+COPY --from=frontend /app/public/build ./public/build
+
+# Install Laravel dependencies
 RUN composer install \
     --no-dev \
     --no-interaction \
     --prefer-dist \
-    --optimize-autoloader
-
-# Install frontend dependencies and build assets
-RUN npm ci && npm run build
+    --optimize-autoloader \
+    --no-progress
 
 # Laravel writable directories
-RUN mkdir -p storage/framework/cache \
+RUN mkdir -p \
+    storage/framework/cache \
     storage/framework/sessions \
     storage/framework/views \
     storage/logs \
     bootstrap/cache \
     && chown -R www-data:www-data storage bootstrap/cache
 
-# Render port configuration
+
+# Render startup script
 RUN printf '#!/bin/sh\n\
 set -e\n\
 PORT="${PORT:-10000}"\n\
