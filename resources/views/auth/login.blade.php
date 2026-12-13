@@ -1690,8 +1690,11 @@
         const toast =
             document.getElementById('toast');
 
+        // Gunakan URL relatif agar browser otomatis memakai origin dan
+        // protokol halaman saat ini (HTTPS pada Reverhost). Ini mencegah
+        // mixed-content tanpa mengubah endpoint maupun metode autentikasi.
         const checkUsernameUrl =
-            @json(route('login.username-check'));
+            @json(route('login.username-check', [], false));
 
         const csrfToken =
             document.querySelector(
