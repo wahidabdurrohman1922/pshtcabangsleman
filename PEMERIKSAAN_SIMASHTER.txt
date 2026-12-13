@@ -1,0 +1,1390 @@
+PEMERIKSAAN STRUKTUR SIMASHTER
+
+========================================
+FILE: app\Http\Controllers\AuthController.php
+========================================
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
+
+class AuthController extends Controller
+{
+    /**
+     * Menampilkan halaman login.
+     */
+    public function showLogin()
+    {
+        return view('auth.login');
+    }
+
+    /**
+     * Memproses login seluruh pengguna SIMASHTER.
+     */
+    public function login(Request $request)
+    {
+        $credentials = $request->validate([
+            'username' => ['required', 'string'],
+            'password' => ['required', 'string'],
+        ]);
+
+        // Periksa username dan password.
+        if (!Auth::attempt($credentials, $request->boolean('remember'))) {
+            throw ValidationException::withMessages([
+                'username' => 'Username atau password tidak sesuai.',
+            ]);
+        }
+
+        $request->session()->regenerate();
+
+        $user = Auth::user();
+
+        // Hanya akun aktif yang boleh masuk.
+        if ($user->status !== 'active') {
+            Auth::logout();
+
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            return back()->withErrors([
+                'username' => 'Akun belum aktif atau belum disetujui administrator.',
+            ])->onlyInput('username');
+        }
+
+        // Pastikan akun memiliki Role.
+        if (!$user->role) {
+            Auth::logout();
+
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            return back()->withErrors([
+                'username' => 'Role akun belum dikonfigurasi. Hubungi Admin Cabang.',
+            ])->onlyInput('username');
+        }
+
+        // Arahkan pengguna berdasarkan Role.
+     
+        return match ($user->role->name) {
+            'admin_cabang' => redirect()->route('dashboard.admin-cabang.index'),
+            'admin_ranting' => redirect()->route('dashboard.admin-ranting.index'),
+            'admin_rayon' => redirect()->route('dashboard.admin-rayon.index'),
+            'siswa' => redirect()->route('dashboard.siswa.index'),
+
+            default => $this->rejectUnknownRole($request),
+        };
+    }
+
+    /**
+     * Menolak role yang tidak dikenal.
+     */
+    private function rejectUnknownRole(Request $request)
+    {
+        Auth::logout();
+
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect()->route('login')->withErrors([
+            'username' => 'Role akun tidak dikenali. Hubungi Admin Cabang.',
+        ]);
+    }
+
+
+    /**
+     * Logout pengguna.
+     */
+    public function logout(Request $request)
+    {
+        Auth::logout();
+
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        return redirect('/login')->with(
+            'success',
+            'Anda berhasil keluar dari SIMASHTER.'
+        );
+    }
+}
+
+========================================
+FILE: app\Http\Controllers\RayonController.php
+========================================
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\OrganizationalUnit;
+use App\Models\Rayon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\View\View;
+
+class RayonController extends Controller
+{
+    /**
+     * Memeriksa apakah pengguna adalah Admin Ranting.
+     */
+    private function isAdminRanting(Request $request): bool
+    {
+        return $request->user()->role->name === 'admin_ranting';
+    }
+
+    /**
+     * Mengambil ID Ranting penugasan Admin Ranting.
+     * Menggunakan tabel user_unit_assignments.
+     */
+    private function assignedUnitId(Request $request): int
+    {
+        $unitId = DB::table('user_unit_assignments')
+            ->where('user_id', $request->user()->id)
+            ->value('organizational_unit_id');
+
+        if (!$unitId) {
+            abort(403, 'Akun Admin Ranting belum memiliki penugasan wilayah.');
+        }
+
+        return (int) $unitId;
+    }
+
+    /**
+     * Membatasi query Rayon sesuai wilayah pengguna.
+     */
+    private function rayonQueryForUser(Request $request)
+    {
+        $query = Rayon::query();
+
+        if ($this->isAdminRanting($request)) {
+            $query->where(
+                'organizational_unit_id',
+                $this->assignedUnitId($request)
+            );
+        }
+
+        return $query;
+    }
+
+    /**
+     * Memastikan Rayon berada dalam wilayah pengguna.
+     */
+    private function authorizeRayon(
+        Request $request,
+        Rayon $rayon
+    ): void {
+        if (
+            $this->isAdminRanting($request) &&
+            (int) $rayon->organizational_unit_id !== $this->assignedUnitId($request)
+        ) {
+            abort(403, 'Anda tidak memiliki akses ke Rayon di luar wilayah penugasan.');
+        }
+    }
+
+    /**
+     * Menampilkan daftar Rayon.
+     */
+    public function index(Request $request): View
+    {
+        $search = $request->query('search');
+
+        $baseQuery = $this->rayonQueryForUser($request);
+
+        $rayons = (clone $baseQuery)
+            ->with('organizationalUnit')
+            ->withCount('students')
+            ->when($search, function ($query, $search) {
+                $query->where(function ($subQuery) use ($search) {
+                    $subQuery
+                        ->where('rayon_name', 'ilike', "%{$search}%")
+                        ->orWhere('rayon_code', 'ilike', "%{$search}%")
+                        ->orWhereHas('organizationalUnit', function ($unitQuery) use ($search) {
+                            $unitQuery->where('unit_name', 'ilike', "%{$search}%");
+                        });
+                });
+            })
+            ->orderBy('rayon_name')
+            ->paginate(15)
+            ->withQueryString();
+
+        $totalRayon = (clone $baseQuery)->count();
+
+        $totalRayonAktif = (clone $baseQuery)
+            ->where('status', 'active')
+            ->count();
+
+        return view('dashboard.rayons.index', compact(
+            'rayons',
+            'search',
+            'totalRayon',
+            'totalRayonAktif'
+        ));
+    }
+
+    /**
+     * Menampilkan formulir tambah Rayon.
+     */
+    public function create(Request $request): View
+    {
+        $rantingQuery = OrganizationalUnit::query()
+            ->where('unit_type', 'RANTING')
+            ->where('status', 'active')
+            ->orderBy('unit_name');
+
+        if ($this->isAdminRanting($request)) {
+            $rantingQuery->where(
+                'id',
+                $this->assignedUnitId($request)
+            );
+        }
+
+        $rantings = $rantingQuery->get();
+
+        if ($rantings->isEmpty()) {
+            abort(403, 'Tidak ada Ranting aktif yang dapat digunakan.');
+        }
+
+        return view('dashboard.rayons.create', compact('rantings'));
+    }
+
+    /**
+     * Menyimpan Rayon baru.
+     */
+    public function store(Request $request): RedirectResponse
+    {
+        $isAdminRanting = $this->isAdminRanting($request);
+
+        $rules = [
+            'rayon_code' => [
+                'required',
+                'string',
+                'max:50',
+                'unique:rayons,rayon_code',
+            ],
+            'rayon_name' => [
+                'required',
+                'string',
+                'max:150',
+            ],
+            'chairperson' => [
+                'nullable',
+                'string',
+                'max:150',
+            ],
+            'phone' => [
+                'nullable',
+                'string',
+                'max:30',
+            ],
+            'email' => [
+                'nullable',
+                'email',
+                'max:150',
+            ],
+            'address' => [
+                'nullable',
+                'string',
+            ],
+            'status' => [
+                'required',
+                Rule::in(['active', 'inactive']),
+            ],
+        ];
+
+        if ($isAdminRanting) {
+            $unitId = $this->assignedUnitId($request);
+
+            $rules['organizational_unit_id'] = [
+                'required',
+                'integer',
+                Rule::in([$unitId]),
+            ];
+        } else {
+            $rules['organizational_unit_id'] = [
+                'required',
+                'integer',
+                Rule::exists('organizational_units', 'id')
+                    ->where(fn ($query) => $query
+                        ->where('unit_type', 'RANTING')
+                        ->where('status', 'active')),
+            ];
+        }
+
+        $validated = $request->validate($rules, [
+            'organizational_unit_id.required' => 'Ranting induk wajib dipilih.',
+            'organizational_unit_id.exists' => 'Ranting induk tidak valid atau tidak aktif. Komisariat tidak dapat dipilih.',
+            'organizational_unit_id.in' => 'Anda hanya dapat menambahkan Rayon pada Ranting penugasan Anda.',
+            'rayon_code.unique' => 'Kode Rayon sudah digunakan.',
+            'rayon_name.required' => 'Nama Rayon wajib diisi.',
+        ]);
+
+        // Admin Ranting tidak boleh menentukan wilayah lain.
+        if ($isAdminRanting) {
+            $validated['organizational_unit_id'] = $this->assignedUnitId($request);
+        }
+
+        Rayon::create($validated);
+
+        return redirect()
+            ->route('dashboard.admin-cabang.rayons.index')
+            ->with('success', 'Data Rayon berhasil ditambahkan.');
+    }
+
+    /**
+     * Menampilkan formulir edit Rayon.
+     */
+    public function edit(Request $request, Rayon $rayon): View
+    {
+        $this->authorizeRayon($request, $rayon);
+
+        $rantingQuery = OrganizationalUnit::query()
+            ->where('unit_type', 'RANTING')
+            ->where('status', 'active')
+            ->orderBy('unit_name');
+
+        if ($this->isAdminRanting($request)) {
+            $rantingQuery->where(
+                'id',
+                $this->assignedUnitId($request)
+            );
+        }
+
+        $rantings = $rantingQuery->get();
+
+        return view('dashboard.rayons.edit', compact(
+            'rayon',
+            'rantings'
+        ));
+    }
+
+    /**
+     * Memperbarui data Rayon.
+     */
+    public function update(
+        Request $request,
+        Rayon $rayon
+    ): RedirectResponse {
+        $this->authorizeRayon($request, $rayon);
+
+        $isAdminRanting = $this->isAdminRanting($request);
+
+        $rules = [
+            'rayon_code' => [
+                'required',
+                'string',
+                'max:50',
+                Rule::unique('rayons', 'rayon_code')
+                    ->ignore($rayon->id),
+            ],
+            'rayon_name' => [
+                'required',
+                'string',
+                'max:150',
+            ],
+            'chairperson' => [
+                'nullable',
+                'string',
+                'max:150',
+            ],
+            'phone' => [
+                'nullable',
+                'string',
+                'max:30',
+            ],
+            'email' => [
+                'nullable',
+                'email',
+                'max:150',
+            ],
+            'address' => [
+                'nullable',
+                'string',
+            ],
+            'status' => [
+                'required',
+                Rule::in(['active', 'inactive']),
+            ],
+        ];
+
+        if ($isAdminRanting) {
+            $unitId = $this->assignedUnitId($request);
+
+            $rules['organizational_unit_id'] = [
+                'required',
+                'integer',
+                Rule::in([$unitId]),
+            ];
+        } else {
+            $rules['organizational_unit_id'] = [
+                'required',
+                'integer',
+                Rule::exists('organizational_units', 'id')
+                    ->where(fn ($query) => $query
+                        ->where('unit_type', 'RANTING')
+                        ->where('status', 'active')),
+            ];
+        }
+
+        $validated = $request->validate($rules, [
+            'organizational_unit_id.required' => 'Ranting induk wajib dipilih.',
+            'organizational_unit_id.exists' => 'Ranting induk tidak valid atau tidak aktif.',
+            'organizational_unit_id.in' => 'Anda tidak dapat memindahkan Rayon ke Ranting lain.',
+            'rayon_code.unique' => 'Kode Rayon sudah digunakan.',
+        ]);
+
+        if ($isAdminRanting) {
+            $validated['organizational_unit_id'] = $this->assignedUnitId($request);
+        }
+
+        $rayon->update($validated);
+
+        return redirect()
+            ->route('dashboard.admin-cabang.rayons.index')
+            ->with('success', 'Data Rayon berhasil diperbarui.');
+    }
+
+    /**
+     * Menghapus Rayon jika belum memiliki data siswa.
+     */
+    public function destroy(
+        Request $request,
+        Rayon $rayon
+    ): RedirectResponse {
+        $this->authorizeRayon($request, $rayon);
+
+        if ($rayon->students()->exists()) {
+            return redirect()
+                ->route('dashboard.admin-cabang.rayons.index')
+                ->with(
+                    'error',
+                    'Rayon tidak dapat dihapus karena masih memiliki data siswa. Nonaktifkan Rayon jika sudah tidak digunakan.'
+                );
+        }
+
+        $rayon->delete();
+
+        return redirect()
+            ->route('dashboard.admin-cabang.rayons.index')
+            ->with('success', 'Data Rayon berhasil dihapus.');
+    }
+}
+
+========================================
+FILE: app\Http\Controllers\Admin\RolePermissionController.php
+========================================
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Http\Controllers\Controller;
+use App\Models\Permission;
+use App\Models\Role;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+class RolePermissionController extends Controller
+{
+    /**
+     * Menampilkan matriks hak akses Admin Ranting dan Admin Rayon.
+     */
+    public function index()
+    {
+        // Role yang boleh dikelola melalui halaman ini.
+        $roles = Role::whereIn('name', [
+            'admin_ranting',
+            'admin_rayon',
+        ])->orderBy('name')->get();
+
+        // Ambil seluruh permission, dikelompokkan berdasarkan modul.
+        // Permission rbac.manage tidak boleh diberikan kepada role lain.
+        $permissions = Permission::where('code', '!=', 'rbac.manage')
+            ->orderBy('module')
+            ->orderBy('code')
+            ->get()
+            ->groupBy('module');
+
+        // Ambil ID permission yang aktif untuk setiap role.
+        $assignedPermissions = [];
+
+        foreach ($roles as $role) {
+            $assignedPermissions[$role->name] =
+                $role->permissions()->pluck('permissions.id')->toArray();
+        }
+
+        return view('admin.permissions.index', compact(
+            'roles',
+            'permissions',
+            'assignedPermissions'
+        ));
+    }
+
+    /**
+     * Menyimpan perubahan hak akses sebuah role.
+     */
+    public function update(Request $request, string $role)
+    {
+        // Batasi hanya dua role yang boleh diperbarui.
+        if (!in_array($role, ['admin_ranting', 'admin_rayon'], true)) {
+            abort(403, 'Role ini tidak boleh diubah.');
+        }
+
+        $targetRole = Role::where('name', $role)->firstOrFail();
+
+        // Validasi data checkbox.
+        $validated = $request->validate([
+            'permission_ids' => ['sometimes', 'array'],
+            'permission_ids.*' => [
+                'integer',
+                'distinct',
+                'exists:permissions,id',
+            ],
+        ]);
+
+        $permissionIds = $validated['permission_ids'] ?? [];
+
+        // Pastikan permission yang dikirim memang boleh diberikan.
+        $allowedIds = Permission::where('code', '!=', 'rbac.manage')
+            ->whereIn('id', $permissionIds)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->toArray();
+
+        if (count($allowedIds) !== count($permissionIds)) {
+            throw ValidationException::withMessages([
+                'permission_ids' => 'Terdapat hak akses yang tidak diizinkan.',
+            ]);
+        }
+
+        // Simpan perubahan secara transaksional.
+        DB::transaction(function () use ($targetRole, $allowedIds) {
+            $targetRole->permissions()->sync($allowedIds);
+        });
+
+        return redirect()
+            ->route('dashboard.admin-cabang.permissions.index')
+            ->with('success', 'Hak akses berhasil diperbarui.');
+    }
+}
+
+========================================
+FILE: routes\web.php
+========================================
+<?php
+
+use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\AuthController;
+use App\Http\Controllers\DashboardController;
+use App\Http\Controllers\RayonController;
+use App\Http\Controllers\Admin\RolePermissionController;
+
+/*
+|--------------------------------------------------------------------------
+| SIMASHTER - PUBLIC WEBSITE
+|--------------------------------------------------------------------------
+*/
+
+Route::view('/', 'welcome')->name('home');
+
+/*
+|--------------------------------------------------------------------------
+| AUTHENTICATION
+|--------------------------------------------------------------------------
+*/
+
+Route::middleware('guest')->group(function () {
+
+    Route::get('/login', [AuthController::class, 'showLogin'])
+        ->name('login');
+
+    Route::post('/login', [AuthController::class, 'login'])
+        ->name('login.process');
+
+});
+
+Route::post('/logout', [AuthController::class, 'logout'])
+    ->middleware(['auth', 'account.active'])
+    ->name('logout');
+
+/*
+|--------------------------------------------------------------------------
+| DASHBOARD SIMASHTER
+|--------------------------------------------------------------------------
+*/
+
+Route::middleware(['auth', 'account.active'])->group(function () {
+
+    /*
+    |--------------------------------------------------------------------------
+    | ADMIN CABANG
+    |--------------------------------------------------------------------------
+    */
+
+    Route::middleware('role:admin_cabang')
+        ->prefix('dashboard/admin-cabang')
+        ->name('dashboard.admin-cabang.')
+        ->group(function () {
+
+            Route::get('/', [DashboardController::class, 'adminCabang'])
+                ->name('index');
+
+            // CRUD MANAJEMEN RAYON
+            Route::resource('rayons', RayonController::class)
+                ->except(['show'])
+                ->names('rayons');
+
+            // MANAJEMEN HAK AKSES
+            Route::get('/manajemen-hak-akses',
+                [RolePermissionController::class, 'index']
+            )->name('permissions.index');
+
+            Route::put('/manajemen-hak-akses/{role}',
+                [RolePermissionController::class, 'update']
+            )->name('permissions.update');
+
+        });
+
+    /*
+    |--------------------------------------------------------------------------
+    | ADMIN RANTING
+    |--------------------------------------------------------------------------
+    */
+
+    Route::middleware('role:admin_ranting')
+        ->prefix('dashboard/admin-ranting')
+        ->name('dashboard.admin-ranting.')
+        ->group(function () {
+
+            Route::view('/', 'dashboard.admin-ranting')
+                ->name('index');
+
+        });
+
+    /*
+    |--------------------------------------------------------------------------
+    | ADMIN RAYON
+    |--------------------------------------------------------------------------
+    */
+
+    Route::middleware('role:admin_rayon')
+        ->prefix('dashboard/admin-rayon')
+        ->name('dashboard.admin-rayon.')
+        ->group(function () {
+
+            Route::view('/', 'dashboard.admin-rayon')
+                ->name('index');
+
+        });
+
+    /*
+    |--------------------------------------------------------------------------
+    | SISWA
+    |--------------------------------------------------------------------------
+    */
+
+    Route::middleware('role:siswa')
+        ->prefix('dashboard/siswa')
+        ->name('dashboard.siswa.')
+        ->group(function () {
+
+            Route::view('/', 'dashboard.siswa')
+                ->name('index');
+
+        });
+
+});
+
+========================================
+FILE: app\Http\Controllers\DashboardController.php
+========================================
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Student;
+use App\Models\Level;
+use App\Models\OrganizationalUnit;
+use App\Models\Rayon;
+use Illuminate\Support\Facades\DB;
+
+class DashboardController extends Controller
+{
+    /**
+     * Dashboard utama Admin Cabang.
+     */
+    public function adminCabang()
+    {
+        // 1. Total siswa aktif
+        $totalSiswaAktif = Student::where('status', 'active')
+            ->count();
+
+        // 2. Rekap siswa aktif berdasarkan tingkatan
+        $rekapTingkatan = Level::query()
+            ->withCount([
+                'students as total_siswa_aktif' => function ($query) {
+                    $query->where('status', 'active');
+                }
+            ])
+            ->orderBy('sort_order')
+            ->get();
+
+        // 3. Data wilayah aktif
+        $totalRanting = OrganizationalUnit::where(
+            'unit_type',
+            'RANTING'
+        )->where('status', 'active')->count();
+
+        $totalKomisariat = OrganizationalUnit::where(
+            'unit_type',
+            'KOMISARIAT'
+        )->where('status', 'active')->count();
+
+        $totalRayon = Rayon::where('status', 'active')->count();
+
+        // 4. Calon pengesahan tahun 2027
+        $totalCalonPengesahan = DB::table('authorization_records')
+            ->where('target_authorization_year', 2027)
+            ->distinct('student_id')
+            ->count('student_id');
+
+        return view('dashboard.admin-cabang', compact(
+            'totalSiswaAktif',
+            'rekapTingkatan',
+            'totalRanting',
+            'totalKomisariat',
+            'totalRayon',
+            'totalCalonPengesahan'
+        ));
+    }
+}
+
+========================================
+FILE: app\Models\User.php
+========================================
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+#[Fillable([
+    'name',
+    'email',
+    'password',
+    'username',
+    'display_name',
+    'phone',
+    'photo_path',
+])]
+#[Hidden([
+    'password',
+    'remember_token',
+])]
+class User extends Authenticatable
+{
+    use HasFactory, Notifiable;
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+            'last_login_at' => 'datetime',
+            'approved_at' => 'datetime',
+        ];
+    }
+
+    // Relasi akun dengan Role
+    public function role(): BelongsTo
+    {
+        return $this->belongsTo(Role::class);
+    }
+
+    // Relasi akun dengan penugasan wilayah
+    public function unitAssignment(): HasOne
+    {
+        return $this->hasOne(UserUnitAssignment::class);
+    }
+
+    // Relasi akun dengan profil siswa
+    public function student(): HasOne
+    {
+        return $this->hasOne(Student::class);
+    }
+}
+
+========================================
+FILE: app\Models\Role.php
+========================================
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class Role extends Model
+{
+    protected $fillable = [
+        'name',
+        'display_name',
+        'description',
+        'is_system',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'is_system' => 'boolean',
+        ];
+    }
+
+    public function users(): HasMany
+    {
+        return $this->hasMany(User::class);
+    }
+
+    public function permissions(): BelongsToMany
+    {
+        return $this->belongsToMany(
+            Permission::class,
+            'role_permissions'
+        )->withTimestamps();
+    }
+}
+
+========================================
+FILE: database\seeders\SimashterInitialDataSeeder.php
+========================================
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\User;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+use RuntimeException;
+
+class SimashterInitialDataSeeder extends Seeder
+{
+    public function run(): void
+    {
+        DB::transaction(function (): void {
+            $now = now();
+
+            /*
+            |--------------------------------------------------------------------------
+            | HELPER: INSERT MASTER DATA SECARA BATCH
+            |--------------------------------------------------------------------------
+            | Data yang sudah ada tidak akan ditimpa.
+            | Pengambilan ID dilakukan secara berkelompok.
+            */
+
+            $insertAndGetIds = function (
+                string $table,
+                string $uniqueColumn,
+                array $records
+            ) use ($now): array {
+                if (empty($records)) {
+                    return [];
+                }
+
+                $rows = [];
+
+                foreach ($records as $record) {
+                    $rows[] = array_merge(
+                        $record,
+                        [
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ]
+                    );
+                }
+
+                foreach (array_chunk($rows, 500) as $chunk) {
+                    DB::table($table)->insertOrIgnore($chunk);
+                }
+
+                $uniqueValues = array_column($records, $uniqueColumn);
+
+                $ids = DB::table($table)
+                    ->whereIn($uniqueColumn, $uniqueValues)
+                    ->pluck('id', $uniqueColumn)
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+
+                foreach ($uniqueValues as $value) {
+                    if (!isset($ids[$value])) {
+                        throw new RuntimeException(
+                            "Data {$table} tidak ditemukan setelah proses insert: {$value}"
+                        );
+                    }
+                }
+
+                return $ids;
+            };
+
+            /*
+            |--------------------------------------------------------------------------
+            | 1. ROLES
+            |--------------------------------------------------------------------------
+            */
+
+            $roles = [
+                [
+                    'name' => 'admin_cabang',
+                    'display_name' => 'Admin Cabang',
+                    'description' => 'Administrator penuh PSHT Cabang Sleman.',
+                    'is_system' => true,
+                ],
+                [
+                    'name' => 'admin_ranting',
+                    'display_name' => 'Admin Ranting',
+                    'description' => 'Administrator dengan akses sesuai wilayah Ranting.',
+                    'is_system' => true,
+                ],
+                [
+                    'name' => 'admin_rayon',
+                    'display_name' => 'Admin Rayon',
+                    'description' => 'Administrator dengan akses sesuai Rayon.',
+                    'is_system' => true,
+                ],
+                [
+                    'name' => 'siswa',
+                    'display_name' => 'Siswa PSHT',
+                    'description' => 'Pengguna dengan akses data pribadi siswa.',
+                    'is_system' => true,
+                ],
+            ];
+
+            $roleIds = $insertAndGetIds(
+                'roles',
+                'name',
+                $roles
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | 2. PERMISSIONS
+            |--------------------------------------------------------------------------
+            */
+
+            $permissionDefinitions = [
+                ['dashboard.view', 'Melihat Dashboard', 'dashboard'],
+
+                ['students.view', 'Melihat Data Siswa', 'students'],
+                ['students.create', 'Menambah Siswa', 'students'],
+                ['students.update', 'Mengubah Data Siswa', 'students'],
+                ['students.delete', 'Menghapus Data Siswa', 'students'],
+                ['students.approve', 'Menyetujui Pendaftaran Siswa', 'students'],
+                ['students.reject', 'Menolak Pendaftaran Siswa', 'students'],
+                ['students.export', 'Ekspor Data Siswa', 'students'],
+                ['students.print', 'Mencetak Data Siswa', 'students'],
+
+                ['organizations.view', 'Melihat Organisasi', 'organizations'],
+                ['organizations.manage', 'Mengelola Organisasi', 'organizations'],
+
+                ['rayons.view', 'Melihat Rayon', 'rayons'],
+                ['rayons.manage', 'Mengelola Rayon', 'rayons'],
+
+                ['promotions.view', 'Melihat Kenaikan Tingkat', 'promotions'],
+                ['promotions.submit', 'Mengajukan Kenaikan Tingkat', 'promotions'],
+                ['promotions.verify', 'Memverifikasi Kenaikan Tingkat', 'promotions'],
+                ['promotions.approve', 'Menyetujui Kenaikan Tingkat', 'promotions'],
+                ['promotions.reject', 'Menolak Kenaikan Tingkat', 'promotions'],
+
+                ['authorization.view', 'Melihat Data Pengesahan', 'authorization'],
+                ['authorization.manage', 'Mengelola Data Pengesahan', 'authorization'],
+                ['authorization.approve', 'Menyetujui Pengesahan', 'authorization'],
+
+                ['finance.view', 'Melihat Keuangan', 'finance'],
+                ['finance.manage', 'Mengelola Keuangan', 'finance'],
+
+                ['reports.view', 'Melihat Laporan', 'reports'],
+                ['reports.export', 'Ekspor Laporan', 'reports'],
+                ['reports.print', 'Mencetak Laporan', 'reports'],
+
+                ['agendas.view', 'Melihat Agenda', 'agendas'],
+                ['agendas.manage', 'Mengelola Agenda', 'agendas'],
+                ['agendas.approve', 'Menyetujui Agenda', 'agendas'],
+
+                ['accounts.manage', 'Mengelola Akun', 'accounts'],
+                ['rbac.manage', 'Mengelola Hak Akses', 'settings'],
+                ['settings.manage', 'Mengelola Pengaturan Sistem', 'settings'],
+                ['audit.view', 'Melihat Audit Log', 'settings'],
+            ];
+
+            $permissions = [];
+
+            foreach ($permissionDefinitions as [$code, $name, $module]) {
+                $permissions[] = [
+                    'code' => $code,
+                    'name' => $name,
+                    'module' => $module,
+                ];
+            }
+
+            $permissionIds = $insertAndGetIds(
+                'permissions',
+                'code',
+                $permissions
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | 3. ROLE PERMISSIONS
+            |--------------------------------------------------------------------------
+            | Relasi yang sudah ada tidak dihapus atau ditimpa.
+            */
+
+            $allPermissionCodes = array_column(
+                $permissionDefinitions,
+                0
+            );
+
+            $rolePermissionMap = [
+                'admin_cabang' => $allPermissionCodes,
+
+                'admin_ranting' => [
+                    'dashboard.view',
+                    'students.view',
+                    'students.create',
+                    'students.update',
+                    'students.approve',
+                    'students.reject',
+                    'organizations.view',
+                    'rayons.view',
+                    'rayons.manage',
+                    'promotions.view',
+                    'promotions.submit',
+                    'promotions.verify',
+                    'promotions.reject',
+                    'authorization.view',
+                    'reports.view',
+                    'reports.export',
+                    'reports.print',
+                    'agendas.view',
+                    'agendas.manage',
+                ],
+
+                'admin_rayon' => [
+                    'dashboard.view',
+                    'students.view',
+                    'students.create',
+                    'students.update',
+                    'promotions.view',
+                    'promotions.submit',
+                    'authorization.view',
+                    'agendas.view',
+                ],
+
+                'siswa' => [
+                    'dashboard.view',
+                    'agendas.view',
+                ],
+            ];
+
+            $rolePermissionRows = [];
+
+            foreach ($rolePermissionMap as $roleName => $codes) {
+                if (!isset($roleIds[$roleName])) {
+                    throw new RuntimeException(
+                        "Role tidak ditemukan: {$roleName}"
+                    );
+                }
+
+                foreach ($codes as $code) {
+                    if (!isset($permissionIds[$code])) {
+                        throw new RuntimeException(
+                            "Permission tidak ditemukan: {$code}"
+                        );
+                    }
+
+                    $rolePermissionRows[] = [
+                        'role_id' => $roleIds[$roleName],
+                        'permission_id' => $permissionIds[$code],
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
+                }
+            }
+
+            foreach (array_chunk($rolePermissionRows, 500) as $chunk) {
+                DB::table('role_permissions')->insertOrIgnore($chunk);
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | 4. ORGANIZATIONAL UNITS
+            |--------------------------------------------------------------------------
+            */
+
+            $units = [
+                ['RNT-SLM', 'Sleman', 'RANTING'],
+                ['RNT-BRH', 'Berbah', 'RANTING'],
+                ['RNT-DPK', 'Depok', 'RANTING'],
+                ['RNT-GMP', 'Gamping', 'RANTING'],
+                ['RNT-KLS', 'Kalasan', 'RANTING'],
+                ['RNT-MGR', 'Minggir', 'RANTING'],
+                ['RNT-MLT', 'Mlati', 'RANTING'],
+                ['RNT-MYD', 'Moyudan', 'RANTING'],
+                ['RNT-NGK', 'Ngaglik', 'RANTING'],
+                ['RNT-NGP', 'Ngemplak', 'RANTING'],
+                ['RNT-PKM', 'Pakem', 'RANTING'],
+                ['RNT-PRM', 'Prambanan', 'RANTING'],
+                ['RNT-SYN', 'Seyegan', 'RANTING'],
+                ['RNT-TMP', 'Tempel', 'RANTING'],
+                ['RNT-TRI', 'Turi', 'RANTING'],
+
+                ['KMS-UGM', 'UGM', 'KOMISARIAT'],
+                ['KMS-UIN', 'UIN', 'KOMISARIAT'],
+                ['KMS-AMK', 'AMIKOM', 'KOMISARIAT'],
+                ['KMS-STP', 'STPN', 'KOMISARIAT'],
+                ['KMS-UTY', 'UTY', 'KOMISARIAT'],
+            ];
+
+            $unitRecords = [];
+
+            foreach ($units as [$code, $name, $type]) {
+                $unitRecords[] = [
+                    'unit_code' => $code,
+                    'unit_name' => $name,
+                    'unit_type' => $type,
+                    'status' => 'active',
+                ];
+            }
+
+            $insertAndGetIds(
+                'organizational_units',
+                'unit_code',
+                $unitRecords
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | 5. LEVELS
+            |--------------------------------------------------------------------------
+            */
+
+            $levels = [
+                ['Polos', 1],
+                ['Jambon', 2],
+                ['Hijau', 3],
+                ['Putih', 4],
+            ];
+
+            $levelRecords = [];
+
+            foreach ($levels as [$name, $order]) {
+                $levelRecords[] = [
+                    'level_name' => $name,
+                    'sort_order' => $order,
+                    'is_active' => true,
+                ];
+            }
+
+            $insertAndGetIds(
+                'levels',
+                'level_name',
+                $levelRecords
+            );
+
+            // Pastikan urutan tingkat tidak tertukar.
+            $storedLevels = DB::table('levels')
+                ->whereIn('level_name', array_column($levels, 0))
+                ->get(['level_name', 'sort_order'])
+                ->keyBy('level_name');
+
+            foreach ($levels as [$name, $order]) {
+                if (
+                    !isset($storedLevels[$name]) ||
+                    (int) $storedLevels[$name]->sort_order !== $order
+                ) {
+                    throw new RuntimeException(
+                        "Konflik urutan tingkat {$name}. Periksa tabel levels."
+                    );
+                }
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | 6. JURUSANS
+            |--------------------------------------------------------------------------
+            */
+
+            $jurusans = [
+                'Pencak Silat Ajaran',
+                'Pencak Silat Prestasi',
+                'Pencak Silat Beladiri Praktis',
+                'Pencak Silat Seni & Budaya',
+            ];
+
+            $jurusanRecords = [];
+
+            foreach ($jurusans as $name) {
+                $jurusanRecords[] = [
+                    'name' => $name,
+                    'is_active' => true,
+                ];
+            }
+
+            $insertAndGetIds(
+                'jurusans',
+                'name',
+                $jurusanRecords
+            );
+
+            /*
+            |--------------------------------------------------------------------------
+            | 7. ADMIN CABANG
+            |--------------------------------------------------------------------------
+            */
+
+            $username = config('simashter.admin.username');
+            $adminName = config('simashter.admin.name');
+            $adminEmail = config('simashter.admin.email');
+            $adminPassword = config('simashter.admin.password');
+
+            if (
+                empty($username) ||
+                empty($adminName) ||
+                empty($adminEmail) ||
+                empty($adminPassword)
+            ) {
+                throw new RuntimeException(
+                    'Konfigurasi Admin Cabang belum lengkap. Periksa variabel SIMASHTER_ADMIN di .env.'
+                );
+            }
+
+            $admin = User::query()
+                ->where('username', $username)
+                ->first();
+
+            if (!$admin) {
+                $emailExists = User::query()
+                    ->where('email', $adminEmail)
+                    ->exists();
+
+                if ($emailExists) {
+                    throw new RuntimeException(
+                        'Email Admin Cabang sudah digunakan akun lain.'
+                    );
+                }
+
+                $admin = new User();
+
+                $admin->name = $adminName;
+                $admin->email = $adminEmail;
+                $admin->username = $username;
+                $admin->display_name = $adminName;
+                $admin->role_id = $roleIds['admin_cabang'];
+                $admin->status = 'active';
+                $admin->approved_at = $now;
+                $admin->password = $adminPassword;
+                $admin->save();
+
+                $this->command?->info(
+                    'Akun Admin Cabang berhasil dibuat.'
+                );
+            } else {
+                if ((int) $admin->role_id !== $roleIds['admin_cabang']) {
+                    throw new RuntimeException(
+                        'Username Admin Cabang sudah digunakan akun dengan role berbeda.'
+                    );
+                }
+
+                $this->command?->info(
+                    'Akun Admin Cabang sudah ada. Data akun dipertahankan.'
+                );
+            }
+
+            /*
+            |--------------------------------------------------------------------------
+            | 8. PERIODE PENDIDIKAN SURO
+            |--------------------------------------------------------------------------
+            */
+
+            $periodName = config('simashter.period.name');
+            $periodStart = config('simashter.period.start_date');
+            $periodEnd = config('simashter.period.end_date');
+            $ageCutoff = config('simashter.period.age_cutoff_date');
+
+            $dateValues = [
+                $periodStart,
+                $periodEnd,
+                $ageCutoff,
+            ];
+
+            $configuredDates = count(
+                array_filter($dateValues, fn ($value) => !empty($value))
+            );
+
+            if ($configuredDates === 3) {
+                if (empty($periodName)) {
+                    throw new RuntimeException(
+                        'Nama periode pendidikan belum dikonfigurasi.'
+                    );
+                }
+
+                try {
+                    $startDate = CarbonImmutable::parse($periodStart);
+                    $endDate = CarbonImmutable::parse($periodEnd);
+                    $ageCutoffDate = CarbonImmutable::parse($ageCutoff);
+                } catch (\Throwable $exception) {
+                    throw new RuntimeException(
+                        'Format tanggal periode pendidikan tidak valid.',
+                        previous: $exception
+                    );
+                }
+
+                if ($endDate->lessThanOrEqualTo($startDate)) {
+                    throw new RuntimeException(
+                        'Tanggal akhir periode harus setelah tanggal mulai.'
+                    );
+                }
+
+                DB::table('academic_periods')->insertOrIgnore([
+                    [
+                        'period_name' => $periodName,
+                        'start_date' => $startDate->toDateString(),
+                        'end_date' => $endDate->toDateString(),
+                        'age_cutoff_date' => $ageCutoffDate->toDateString(),
+                        'is_active' => false,
+                        'notes' => 'Periode pendidikan berdasarkan siklus Suro.',
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ],
+                ]);
+
+                $this->command?->info(
+                    "Periode {$periodName} sudah diperiksa atau dibuat."
+                );
+            } elseif ($configuredDates === 0) {
+                $this->command?->warn(
+                    'Periode pendidikan belum dibuat karena tanggal belum dikonfigurasi.'
+                );
+            } else {
+                throw new RuntimeException(
+                    'Konfigurasi tanggal periode belum lengkap. Isi ketiga tanggal atau kosongkan semuanya.'
+                );
+            }
+
+        }, 3);
+
+        $this->command?->info(
+            'Seeder awal SIMASHTER berhasil diselesaikan.'
+        );
+    }
+}
